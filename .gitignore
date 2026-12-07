@@ -1,2 +1,7 @@
 __pycache__/
 .env
+# File data bot (berisi cookie sesi Netflix live) — JANGAN PERNAH ter-commit.
+cookies.json
+usage.json
+cookie-*.json
+data/

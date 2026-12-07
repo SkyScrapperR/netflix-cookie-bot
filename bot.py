@@ -80,11 +80,14 @@ def can_claim(user_id: int, usage: dict, today: str | None = None) -> bool:
 
 def claim_cookie(user_id: int, cookies: list, usage: dict,
                  today: str | None = None) -> dict | None:
-    """Ambil 1 cookie acak dari stok. Return None kalau stok kosong / limit habis."""
+    """Ambil 1 cookie acak dari stok. Cookie yang diklaim DIHAPUS dari stok
+    (stok habis-pakai: satu cookie hanya untuk satu user) dan pemanggil wajib
+    menyimpan ulang file cookies setelah klaim. Return None kalau stok
+    kosong / limit habis."""
     today = today or date.today().isoformat()
     if not cookies or not can_claim(user_id, usage, today):
         return None
-    cookie = random.choice(cookies)
+    cookie = cookies.pop(random.randrange(len(cookies)))
     entry = usage.setdefault(str(user_id), {})
     entry[today] = entry.get(today, 0) + 1
     return cookie
@@ -142,6 +145,7 @@ async def cookie(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             )
         return
     _save(USAGE_FILE, usage)
+    _save(COOKIES_FILE, cookies)  # stok berkurang: cookie yang diklaim sudah dihapus
     fname = DATA_DIR / f"cookie-{user_id}.json"
     fname.write_text(json.dumps([picked], indent=2))
     await update.message.reply_document(
