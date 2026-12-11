@@ -42,6 +42,7 @@ log = logging.getLogger("netflix-cookie-bot")
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", "."))
 COOKIES_FILE = DATA_DIR / "cookies.json"
+LINKS_FILE = DATA_DIR / "links.json"
 USAGE_FILE = DATA_DIR / "usage.json"
 DAILY_LIMIT = int(os.environ.get("DAILY_LIMIT", "1"))
 
@@ -64,6 +65,10 @@ def _save(path: Path, data) -> None:
 
 def load_cookies() -> list:
     return _load(COOKIES_FILE, [])
+
+
+def load_links() -> list:
+    return _load(LINKS_FILE, [])
 
 
 def load_usage() -> dict:
@@ -103,6 +108,33 @@ def add_cookie(cookies: list, cookie: dict) -> list:
     return cookies
 
 
+def add_link(links: list, url: str) -> list:
+    """Tambah 1 link login nftoken ke stok. Wajib link netflix.com?nftoken=..."""
+    url = (url or "").strip()
+    if "netflix.com" not in url or "nftoken=" not in url:
+        raise ValueError("bukan link nftoken Netflix yang valid")
+    if url in links:
+        raise ValueError("link ini sudah ada di stok")
+    links.append(url)
+    return links
+
+
+def claim_link(user_id: int, links: list, usage: dict,
+               today: str | None = None) -> str | None:
+    """Ambil 1 link nftoken acak dari stok. Link yang diklaim DIHAPUS dari
+    stok (satu link hanya untuk satu user, token biasanya sekali pakai) dan
+    pemanggil wajib menyimpan ulang file links setelah klaim. Limit harian
+    SAMA dengan /cookie (satu penghitung usage). Return None kalau stok
+    kosong / limit habis."""
+    today = today or date.today().isoformat()
+    if not links or not can_claim(user_id, usage, today):
+        return None
+    url = links.pop(random.randrange(len(links)))
+    entry = usage.setdefault(str(user_id), {})
+    entry[today] = entry.get(today, 0) + 1
+    return url
+
+
 def is_admin(user_id: int) -> bool:
     return ADMIN_ID != 0 and user_id == ADMIN_ID
 
@@ -112,11 +144,12 @@ def is_admin(user_id: int) -> bool:
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "Bot bagi cookie Netflix (akun pemilik bot).\n\n"
+        "/link — ambil 1 link login, tinggal klik, maks 1x/hari\n"
         "/cookie — ambil 1 cookie, maks 1x/hari\n"
         "/bantuan — cara import cookie ke browser\n\n"
-        "Cookie = sesi login yang udah masuk. Import ke browser, "
-        "langsung login tanpa password. Cookie bisa mati kapan aja "
-        "kalau pemilik akun cabut sesinya."
+        "Link/cookie = sesi login yang udah masuk, langsung login "
+        "tanpa password. Bisa mati kapan aja kalau pemilik akun "
+        "cabut sesinya."
     )
 
 
@@ -156,6 +189,43 @@ async def cookie(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     fname.unlink(missing_ok=True)
 
 
+async def link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user_id = update.effective_user.id
+    links = load_links()
+    usage = load_usage()
+    picked = claim_link(user_id, links, usage)
+    if picked is None:
+        if not links:
+            await update.message.reply_text("Stok link lagi kosong, coba lagi nanti.")
+        else:
+            await update.message.reply_text(
+                "Limit harian kamu udah habis (1x/hari). Balik lagi besok ya."
+            )
+        return
+    _save(USAGE_FILE, usage)
+    _save(LINKS_FILE, links)  # stok berkurang: link yang diklaim sudah dihapus
+    await update.message.reply_text(
+        "Ini link login kamu (1x/hari). Klik link-nya, langsung masuk "
+        "Netflix tanpa password.\n\n"
+        f"{picked}\n\n"
+        "Link ini sekali pakai dan cuma buat kamu — jangan disebar. "
+        "Kalau pas diklik malah ke halaman login, linknya udah mati; "
+        "minta lagi besok (limit 1/hari)."
+    )
+
+
+async def tambahlink(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin: /tambahlink lalu paste link nftoken (boleh banyak, satu per baris)."""
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("Perintah ini cuma buat admin.")
+        return
+    await update.message.reply_text(
+        "Kirim link nftoken-nya (paste teks; boleh banyak sekaligus, "
+        "satu link per baris)."
+    )
+    context.user_data["menunggu_link"] = True
+
+
 async def tambah(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Admin: /tambah lalu paste JSON cookie, atau kirim file .json berisi cookie."""
     if not is_admin(update.effective_user.id):
@@ -168,6 +238,28 @@ async def tambah(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def terima_cookie(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    # Satu handler pesan untuk dua mode tambah: link nftoken / cookie JSON.
+    if context.user_data.get("menunggu_link"):
+        if not is_admin(update.effective_user.id):
+            context.user_data["menunggu_link"] = False
+            return
+        raw = update.message.text or ""
+        urls = [u.strip() for u in raw.replace(",", "\n").splitlines() if u.strip()]
+        links = load_links()
+        ok, gagal = 0, []
+        for url in urls:
+            try:
+                add_link(links, url)
+                ok += 1
+            except ValueError as e:
+                gagal.append(str(e))
+        _save(LINKS_FILE, links)
+        context.user_data["menunggu_link"] = False
+        pesan = f"Disimpan {ok} link. Stok link sekarang: {len(links)}."
+        if gagal:
+            pesan += f"\n{len(gagal)} ditolak: {gagal[0]}"
+        await update.message.reply_text(pesan)
+        return
     if not context.user_data.get("menunggu_cookie"):
         return
     if not is_admin(update.effective_user.id):
@@ -198,7 +290,10 @@ async def stok(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("Perintah ini cuma buat admin.")
         return
     cookies = load_cookies()
-    await update.message.reply_text(f"Stok cookie: {len(cookies)}.")
+    links = load_links()
+    await update.message.reply_text(
+        f"Stok link: {len(links)}. Stok cookie: {len(cookies)}."
+    )
 
 
 # ---------- health endpoint (biar Render gratis nggak tidur) ----------
@@ -224,7 +319,9 @@ def main() -> None:
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("bantuan", bantuan))
     application.add_handler(CommandHandler("cookie", cookie))
+    application.add_handler(CommandHandler("link", link))
     application.add_handler(CommandHandler("tambah", tambah))
+    application.add_handler(CommandHandler("tambahlink", tambahlink))
     application.add_handler(CommandHandler("stok", stok))
     application.add_handler(
         MessageHandler(filters.TEXT | filters.Document.ALL, terima_cookie)
